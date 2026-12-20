@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import worker from './worker.js';
+const sqlite=new DatabaseSync(':memory:');
+sqlite.exec(readFileSync(new URL('./schema.sql',import.meta.url),'utf8'));
+const DB={prepare(sql){return {bind(...params){const s=sqlite.prepare(sql);return{async first(){return s.get(...params)||null},async run(){const r=s.run(...params);return{meta:{changes:Number(r.changes)}}},async all(){return{results:s.all(...params)}}}}}}};
+async function api(name,body,expected=200){const r=process.env.TEST_URL?await fetch(process.env.TEST_URL+'/api/'+name,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}):await worker.fetch(new Request('https://test.local/api/'+name,{method:'POST',body:JSON.stringify(body)}),{DB});const data=await r.json();assert.equal(r.status,expected,JSON.stringify(data));return data}
+async function keys(){const k=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},false,['deriveKey']);return {key:k,pub:Buffer.from(await crypto.subtle.exportKey('raw',k.publicKey)).toString('base64')}}
+const H=await keys(), G=await keys(), G2=await keys(), G3=await keys();
+const h=await api('relay-create',{max:3,pub:H.pub});
+const guests=await Promise.all([G,G2,G3].map(k=>api('relay-join',{code:h.code,pub:k.pub})));
+assert.equal(new Set(guests.map(g=>g.slot)).size,3);
+await api('relay-join',{code:h.code,pub:G.pub},409);
+const aes=await crypto.subtle.deriveKey({name:'ECDH',public:G.key.publicKey},H.key.privateKey,{name:'AES-GCM',length:128},false,['encrypt','decrypt']);
+const aes2=await crypto.subtle.deriveKey({name:'ECDH',public:H.key.publicKey},G.key.privateKey,{name:'AES-GCM',length:128},false,['encrypt','decrypt']);
+const iv=crypto.getRandomValues(new Uint8Array(12)),plain=new Int16Array([10,-200,3000]);
+const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv},aes,plain);
+const state={type:'state',stage:1,x:2,y:3};
+const hv=await api('relay-sync',{...h,state,voice:{seq:1,targets:{[guests[0].slot]:{iv:Buffer.from(iv).toString('base64'),data:Buffer.from(ciphertext).toString('base64')}}}});
+assert.equal(hv.members.filter(Boolean).length,4);
+const gv=await api('relay-sync',{...guests[0]});
+assert.deepEqual(gv.members[0].state,state);
+const voice=gv.members[0].voice.targets[guests[0].slot];
+const decrypted=await crypto.subtle.decrypt({name:'AES-GCM',iv:Buffer.from(voice.iv,'base64')},aes2,Buffer.from(voice.data,'base64'));
+assert.deepEqual(new Int16Array(decrypted),plain);
+await api('relay-sync',{...guests[1],cue:{label:'LEFT',id:42}});
+const cues=await api('relay-sync',{...h,state});assert.deepEqual(cues.members[guests[1].slot+1].cue,{label:'LEFT',id:42});
+await api('relay-sync',{code:h.code,guest:'bad'},403);
+await api('relay-leave',guests[0]);
+const newGuest=await api('relay-join',{code:h.code,pub:G.pub});
+assert.equal(newGuest.slot,guests[0].slot);
+await api('relay-sync',guests[0],403);
+await api('relay-leave',h);
+await api('relay-sync',newGuest,404);
+console.log('PASS: 4-player room, full-room denial, game state, encrypted voice roundtrip, unauthorized access denial, seat reuse, close.');
